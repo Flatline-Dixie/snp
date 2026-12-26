@@ -151,7 +151,8 @@ def _is_soft_404(body: bytes, content_type: str, digests: set[str], lengths: lis
     reference = sum(lengths) / len(lengths)
     if reference <= 0:
         return False
-    return abs(len(body) - reference) <= max(8, reference * 0.02)
+    tolerance = max(3, reference * 0.01) if reference < 1024 else max(8, reference * 0.02)
+    return abs(len(body) - reference) <= tolerance
 
 
 def _looks_real(spec: ProbeSpec, body: bytes, content_type: str, status: int) -> bool:
@@ -249,6 +250,19 @@ def _probe_one(
     )
 
 
+def _probe_base_url(page_url: str) -> str:
+    parts = urlsplit(page_url)
+    base_path = parts.path or "/"
+    if not base_path.endswith("/"):
+        tail = base_path.rsplit("/", 1)[-1]
+        base_path = (
+            base_path + "/"
+            if "." not in tail
+            else base_path.rsplit("/", 1)[0] + "/"
+        )
+    return urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))
+
+
 def probe_wellknown(
     page_url: str,
     fetcher: SafeFetcher,
@@ -261,11 +275,7 @@ def probe_wellknown(
     if max_resources < 1 or concurrency < 1:
         raise ValueError("max_resources and concurrency must be positive")
 
-    parts = urlsplit(page_url)
-    base_path = parts.path or "/"
-    if not base_path.endswith("/"):
-        base_path += "/"
-    page_url = urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))
+    page_url = _probe_base_url(page_url)
 
     result = ProbeResult()
     specs = wordlist[:max_resources]

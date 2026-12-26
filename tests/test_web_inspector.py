@@ -14,11 +14,20 @@ import pytest
 
 from silentnight.cli import main
 from silentnight.config import DetectionPattern, load_allowed_hosts
-from silentnight.probe import ProbeSpec, _looks_real, probe_wellknown
+from silentnight.probe import (
+    DEFAULT_WORDLIST,
+    ProbeResult,
+    ProbeSpec,
+    _digest,
+    _is_soft_404,
+    _looks_real,
+    _probe_base_url,
+    probe_wellknown,
+)
 from silentnight.resource_discovery import retrieve_resources
 from silentnight.source_view import render_sources, save_public_sources
 from silentnight.url_validation import URLValidationError, display_url
-from silentnight.web_fetch import SafeFetcher, UA_PRESETS, URLScope, WebFetchError
+from silentnight.web_fetch import FetchedResponse, SafeFetcher, UA_PRESETS, URLScope, WebFetchError
 from silentnight.web_models import SourceResource, WebScanResult
 from silentnight.web_reporting import write_web_report
 from silentnight.web_scanner import scan_resources
@@ -540,6 +549,10 @@ def test_probe_cli_discovers_paths_relative_to_page_directory_and_keeps_observat
             "--probe",
             "--max-resources",
             "1",
+            "--probe-max",
+            "1",
+            "--probe-concurrency",
+            "1",
             "--request-delay",
             "0.05",
             "--format",
@@ -558,6 +571,103 @@ def test_probe_cli_discovers_paths_relative_to_page_directory_and_keeps_observat
     assert "/panel/.env" in mock_site.requests
     assert wellknown and wellknown[0]["confidence"] == 0.9
     assert wellknown[0]["resource_url"].endswith("/panel/.env")
+
+
+def test_probe_cli_has_independent_path_and_concurrency_budgets(
+    mock_site: MockSite,
+    monkeypatch,
+) -> None:
+    from silentnight import cli
+
+    observed: list[tuple[int, int]] = []
+    mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
+
+    def recording_probe(_url, _fetcher, *, max_resources, concurrency):
+        observed.append((max_resources, concurrency))
+        return ProbeResult()
+
+    monkeypatch.setattr(cli, "probe_wellknown", recording_probe)
+    status = main(
+        [
+            "web",
+            mock_site.base_url + "/",
+            "--local-lab",
+            "--probe",
+            "--max-resources",
+            "1",
+            "--request-delay",
+            "0.05",
+        ]
+    )
+
+    assert status == 0
+    assert observed == [(60, 4)]
+
+
+def test_probe_uses_full_default_wordlist_and_accepts_binary_ds_store() -> None:
+    class RecordingFetcher:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def fetch(self, url: str) -> FetchedResponse:
+            self.urls.append(url)
+            if ".probe-" in url:
+                body = b"x" * 350
+                content_type = "text/plain"
+            elif url.endswith("/.DS_Store"):
+                body = b"\x00\x00\x00\x01Bud1data"
+                content_type = "application/octet-stream"
+            else:
+                body = b"exposed resource at " + url.encode() + b" " + b"x" * 400
+                content_type = "text/plain"
+            return FetchedResponse(url, body, content_type)
+
+    fetcher = RecordingFetcher()
+    result = probe_wellknown(
+        "http://example.test/",
+        fetcher,
+        max_resources=60,
+    )
+
+    assert result.attempted == len(DEFAULT_WORDLIST)
+    assert any(url.endswith("/crossdomain.xml") for url in fetcher.urls)
+    ds_store = next(item for item in result.resources if item.kind == "listing")
+    assert ds_store.raw_bytes == b"\x00\x00\x00\x01Bud1data"
+
+
+def test_real_env_is_not_rejected_by_short_soft_404_length_match() -> None:
+    class VaryingNotFoundFetcher:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def fetch(self, url: str) -> FetchedResponse:
+            self.urls.append(url)
+            if ".probe-" in url:
+                body = b"N" * 340
+            else:
+                body = b"PASSWORD=ShortErrorWindowSecret-42".ljust(348, b"x")
+            return FetchedResponse(url, body, "text/plain")
+
+    fetcher = VaryingNotFoundFetcher()
+    result = probe_wellknown(
+        "http://example.test/index.php",
+        fetcher,
+        max_resources=1,
+        concurrency=1,
+        wordlist=(ProbeSpec(".env", "env", "high", "environment file"),),
+    )
+
+    assert result.soft_404 is True
+    assert len(result.resources) == 1
+    assert fetcher.urls[-1] == "http://example.test/.env"
+    assert _probe_base_url("http://example.test:8080/panel") == "http://example.test:8080/panel/"
+
+
+def test_exact_350_byte_soft_404_is_rejected() -> None:
+    body = b"Not found " + b"x" * 340
+
+    assert len(body) == 350
+    assert _is_soft_404(body, "text/plain", {_digest(body)}, [350, 350])
 
 
 @pytest.mark.parametrize(

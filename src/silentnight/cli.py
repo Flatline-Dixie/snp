@@ -81,12 +81,30 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
         default="identity",
         help="HTTP response compression to request (default: identity)",
     )
-    parser.add_argument("--insecure", action="store_true", help="disable TLS certificate verification")
-    parser.add_argument("--retries", type=int, default=0, metavar="COUNT")
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="disable TLS certificate verification (unsafe; authorized testing only)",
+    )
+    parser.add_argument("--retries", type=int, default=0, metavar="COUNT", help="network retries")
     parser.add_argument(
         "--probe",
         action="store_true",
-        help="also request common well-known paths (additional GET requests)",
+        help="also request common well-known paths (inspect displays retrieved bodies)",
+    )
+    parser.add_argument(
+        "--probe-max",
+        type=int,
+        default=60,
+        metavar="COUNT",
+        help="maximum candidate paths to probe (default: 60)",
+    )
+    parser.add_argument(
+        "--probe-concurrency",
+        type=int,
+        default=4,
+        metavar="COUNT",
+        help="concurrent probe workers (default: 4)",
     )
     parser.add_argument("--min-confidence", type=float, default=0.0, metavar="0..1")
     parser.add_argument(
@@ -167,6 +185,8 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.error("--max-bytes and --max-resources must be positive")
     if args.retries < 0:
         parser.error("--retries must not be negative")
+    if args.probe_max < 1 or args.probe_concurrency < 1:
+        parser.error("--probe-max and --probe-concurrency must be positive")
     try:
         initial_url, is_bare_target = _normalize_target(args.url)
         patterns = load_custom_patterns(args.config)
@@ -329,7 +349,8 @@ def _retrieve_with_fallback(
             probe_wellknown(
                 initial_url,
                 fetcher,
-                max_resources=args.max_resources,
+                max_resources=args.probe_max,
+                concurrency=args.probe_concurrency,
             )
             if args.probe and result.resources
             else None
@@ -357,7 +378,8 @@ def _retrieve_with_fallback(
             probe_wellknown(
                 fallback_url,
                 fallback_fetcher,
-                max_resources=args.max_resources,
+                max_resources=args.probe_max,
+                concurrency=args.probe_concurrency,
             )
             if args.probe
             else None
