@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from .config import DetectionPattern
-from .detection import Candidate, find_candidates, mask_secret
+from .detection import Candidate, find_candidates, find_candidates_in_text, mask_secret
 from .web_models import SourceResource, WebDisclosure, WebFinding
 from .url_validation import display_url
 
@@ -144,36 +144,43 @@ def scan_resources(
     seen: set[tuple[str, int, str, bytes]] = set()
     for resource in resources:
         comment_state: str | None = None
+        candidates = find_candidates_in_text(
+            resource.content,
+            custom_patterns,
+            allow_block_scalars=True,
+        )
         for line_number, line in enumerate(resource.content.splitlines(), start=1):
             comment_candidates, comment_state = find_sensitive_comment_candidates(
                 line,
                 line_number,
                 comment_state,
             )
-            candidates = [
-                *find_candidates(line, line_number, custom_patterns),
-                *comment_candidates,
-            ]
-            for candidate in candidates:
-                if candidate.confidence < min_confidence:
-                    continue
-                masked = mask_secret(candidate.value)
-                evidence_digest = hashlib.sha256(candidate.value.encode("utf-8")).digest()
-                key = (resource.url, line_number, candidate.secret_type, evidence_digest)
-                if key in seen:
-                    continue
-                seen.add(key)
-                findings.append(
-                    WebFinding(
-                        resource.url,
-                        line_number,
-                        candidate.secret_type,
-                        candidate.confidence,
-                        masked,
-                        _remediation(candidate.secret_type),
-                        _finding_severity(candidate.secret_type),
-                    )
+            candidates.extend(comment_candidates)
+        for candidate in candidates:
+            if candidate.confidence < min_confidence:
+                continue
+            masked = mask_secret(candidate.value)
+            evidence_digest = hashlib.sha256(candidate.value.encode("utf-8")).digest()
+            key = (
+                resource.url,
+                candidate.line,
+                candidate.secret_type,
+                evidence_digest,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(
+                WebFinding(
+                    resource.url,
+                    candidate.line,
+                    candidate.secret_type,
+                    candidate.confidence,
+                    masked,
+                    _remediation(candidate.secret_type),
+                    _finding_severity(candidate.secret_type),
                 )
+            )
     return findings
 
 

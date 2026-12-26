@@ -139,6 +139,20 @@ _PLACEHOLDERS = {
 _PLACEHOLDER_PREFIXES = ("<", "${", "your_", "replace_", "insert_", "example_", "test_")
 _PLACEHOLDER_MARKERS = ("placeholder", "changeme", "notasecret", "redacted", "xxxx")
 _PUBLIC_STRIPE_KEY = re.compile(r"(?i)^pk_(?:test|live)_")
+_PEM_BLOCK = re.compile(
+    r"(?P<secret>-----BEGIN (?P<label>(?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY)-----"
+    r"[\"']{0,3}[ \t]*\r?\n.*?-----END (?P=label)-----)",
+    re.DOTALL,
+)
+_WRAPPED_CREDENTIAL = re.compile(
+    rf"(?i)(?<![A-Za-z0-9])(?:[\"'](?P<quoted_key>{_KEYS})[\"']|(?P<key>{_KEYS}))"
+    r"(?![A-Za-z0-9])\s*(?:=|:=|:|=>)\s*(?:\r?\n[ \t]*)+[\"']"
+    r"(?P<secret>[^\"'\r\n]{1,512})[\"']"
+)
+_BLOCK_CREDENTIAL = re.compile(
+    rf"(?i)^(?P<indent>[ \t]*)(?P<key>{_KEYS})(?![A-Za-z0-9])"
+    r"\s*(?::|=)\s*[|>][+-]?[ \t]*$"
+)
 
 
 def is_placeholder(value: str) -> bool:
@@ -229,3 +243,138 @@ def find_candidates(
         occupied.append((start, end))
 
     return candidates
+
+
+def _multiline_secret_spans(
+    text: str,
+    *,
+    allow_block_scalars: bool,
+) -> list[tuple[int, int, Candidate]]:
+    """Find bounded multiline constructs and their absolute source spans."""
+    matches: list[tuple[int, int, Candidate]] = []
+
+    for match in _PEM_BLOCK.finditer(text):
+        start, end = match.span("secret")
+        line = text.count("\n", 0, start) + 1
+        line_start = text.rfind("\n", 0, start) + 1
+        header_end = text.find("\n", start, end)
+        candidate = Candidate(
+            line,
+            "private key header",
+            1.0,
+            re.sub(r"\s+", "", match.group("secret")),
+            start - line_start,
+            (header_end if header_end >= 0 else end) - line_start,
+        )
+        matches.append((start, end, candidate))
+
+    for match in _WRAPPED_CREDENTIAL.finditer(text):
+        start, end = match.span("secret")
+        line = text.count("\n", 0, start) + 1
+        line_start = text.rfind("\n", 0, start) + 1
+        key = match.group("key") or match.group("quoted_key")
+        candidate = Candidate(
+            line,
+            _classify_key(key or ""),
+            0.88,
+            match.group("secret"),
+            start - line_start,
+            end - line_start,
+        )
+        matches.append((start, end, candidate))
+
+    if allow_block_scalars:
+        lines = text.splitlines(keepends=True)
+        offset = 0
+        index = 0
+        while index < len(lines):
+            raw_line = lines[index]
+            line_text = raw_line.rstrip("\r\n")
+            match = _BLOCK_CREDENTIAL.match(line_text)
+            if match is not None:
+                base_indent = len(match.group("indent").expandtabs(8))
+                block_start = offset + len(raw_line)
+                block_end = block_start
+                next_index = index + 1
+                while next_index < len(lines):
+                    following = lines[next_index]
+                    content = following.rstrip("\r\n")
+                    if content.strip() and len(content) - len(content.lstrip(" \t")) <= base_indent:
+                        break
+                    block_end += len(following)
+                    next_index += 1
+                value = text[block_start:block_end].rstrip("\r\n")
+                if value.strip():
+                    key = match.group("key")
+                    candidate = Candidate(
+                        index + 1,
+                        _classify_key(key),
+                        0.88,
+                        " ".join(value.split()),
+                        len(match.group("indent")),
+                        len(line_text),
+                    )
+                    if not any(
+                        block_start < existing_end and block_end > existing_start
+                        for existing_start, existing_end, _ in matches
+                    ):
+                        matches.append((block_start, block_end, candidate))
+                offset = block_end
+                index = next_index
+            else:
+                offset += len(raw_line)
+                index += 1
+
+    return [item for item in matches if not is_placeholder(item[2].value)]
+
+
+def find_candidates_in_text(
+    text: str,
+    custom_patterns: list[DetectionPattern] | None = None,
+    *,
+    allow_unquoted: bool = False,
+    allow_block_scalars: bool = False,
+) -> list[Candidate]:
+    """Find candidates in bounded source text, including multiline constructs."""
+    lines = text.splitlines()
+    candidates = [
+        candidate
+        for line_number, line in enumerate(lines, start=1)
+        for candidate in find_candidates(
+            line,
+            line_number,
+            custom_patterns,
+            allow_unquoted=allow_unquoted,
+        )
+    ]
+    multiline = _multiline_secret_spans(text, allow_block_scalars=allow_block_scalars)
+    pem_line_ranges = [
+        (candidate.line, candidate.line + text.count("\n", start, end))
+        for start, end, candidate in multiline
+        if candidate.secret_type == "private key header"
+    ]
+    candidates = [
+        candidate for candidate in candidates
+        if not (
+            (
+                candidate.secret_type == "private key header"
+                and any(first == candidate.line for first, _ in pem_line_ranges)
+            )
+            or (
+                candidate.secret_type == "high-entropy string"
+                and any(first <= candidate.line <= last for first, last in pem_line_ranges)
+            )
+        )
+    ]
+    candidates.extend(candidate for _, _, candidate in multiline)
+    return candidates
+
+
+def mask_multiline_values(text: str) -> str:
+    """Mask multiline secret spans while preserving original line structure."""
+    chars = list(text)
+    for start, end, _ in _multiline_secret_spans(text, allow_block_scalars=True):
+        for index in range(start, end):
+            if chars[index] not in "\r\n\t ":
+                chars[index] = "*"
+    return "".join(chars)

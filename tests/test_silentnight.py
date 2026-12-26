@@ -10,7 +10,10 @@ from silentnight.config import load_custom_patterns
 from silentnight.detection import find_candidates, mask_secret
 from silentnight.entropy import shannon_entropy
 from silentnight.reporting import write_report
+from silentnight.source_view import render_sources
 from silentnight.scanner import scan_directory
+from silentnight.web_models import SourceResource
+from silentnight.web_scanner import scan_resources
 
 
 def test_entropy_and_masking() -> None:
@@ -42,6 +45,74 @@ def test_detects_credentials_connection_string_and_private_key(tmp_path: Path) -
     ]
     for raw_secret in ("deploy-user", "S3cure-Password-42", "dbuser:VerySecretPass"):
         assert all(raw_secret not in item.masked_value for item in result.findings)
+
+
+def test_detects_multiline_credentials_and_masks_pem_material(tmp_path: Path) -> None:
+    wrapped_secret = "WrappedPassword-42"
+    pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"
+    (tmp_path / "app.json").write_text(
+        '{\n  "credentials": {\n    "password":\n      "' + wrapped_secret + '"\n  }\n}\n',
+        encoding="utf-8",
+    )
+    pem_content = (
+        "private_key: |\n"
+        "  -----BEGIN PRIVATE KEY-----\n"
+        f"  {pem_body}\n"
+        "  -----END PRIVATE KEY-----\n"
+    )
+    yaml_secret = "YamlBlockSecret-42"
+    yaml_content = f"password: |\n  {yaml_secret}\n"
+    (tmp_path / "keys.yaml").write_text(pem_content, encoding="utf-8")
+    (tmp_path / "settings.yaml").write_text(yaml_content, encoding="utf-8")
+
+    result = scan_directory(tmp_path)
+
+    assert [(item.filename, item.line, item.secret_type) for item in result.findings] == [
+        ("app.json", 4, "hardcoded password"),
+        ("keys.yaml", 2, "private key header"),
+        ("settings.yaml", 1, "hardcoded password"),
+    ]
+    assert all(
+        value not in item.masked_value
+        for value in (wrapped_secret, pem_body, yaml_secret)
+        for item in result.findings
+    )
+
+    source = SourceResource(
+        "https://example.test/keys.yaml",
+        pem_content,
+        "source",
+        "text/plain",
+    )
+    web_findings = scan_resources([source])
+    assert [(item.line, item.finding_type) for item in web_findings] == [
+        (2, "private key header"),
+    ]
+    yaml_source = SourceResource(
+        "https://example.test/settings.yaml",
+        yaml_content,
+        "source",
+        "text/plain",
+    )
+    yaml_findings = scan_resources([yaml_source])
+    assert [(item.line, item.finding_type) for item in yaml_findings] == [
+        (1, "hardcoded password"),
+    ]
+    wrapped_source = SourceResource(
+        "https://example.test/settings.json",
+        '{\n  "password":\n    "' + wrapped_secret + '"\n}\n',
+        "source",
+        "application/json",
+    )
+    wrapped_findings = scan_resources([wrapped_source])
+    assert [(item.line, item.finding_type) for item in wrapped_findings] == [
+        (3, "hardcoded password"),
+    ]
+    terminal = io.StringIO()
+    render_sources([source, wrapped_source, yaml_source], stream=terminal)
+    assert pem_body not in terminal.getvalue()
+    assert wrapped_secret not in terminal.getvalue()
+    assert yaml_secret not in terminal.getvalue()
 
 
 def test_detects_underscore_separated_credential_names(tmp_path: Path) -> None:

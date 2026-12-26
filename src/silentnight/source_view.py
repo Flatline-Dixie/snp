@@ -8,7 +8,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 from .config import DetectionPattern
-from .detection import Candidate, find_candidates, mask_secret
+from .detection import Candidate, find_candidates, mask_multiline_values, mask_secret
 from .web_models import SourceResource, WebFinding
 from .web_scanner import find_sensitive_comment_candidates
 
@@ -200,10 +200,11 @@ def _visible_lines(
     pretty: bool,
     custom_patterns: list[DetectionPattern] | None,
 ) -> tuple[list[DisplayLine], bool]:
-    raw_lines = resource.content.splitlines()
+    masked_content = mask_multiline_values(resource.content)
+    raw_lines = masked_content.splitlines()
     should_pretty = pretty and is_minified(resource)
     if should_pretty:
-        display_lines = pretty_format(resource.content)
+        display_lines = pretty_format(masked_content)
     else:
         display_lines = [
             DisplayLine(index, text)

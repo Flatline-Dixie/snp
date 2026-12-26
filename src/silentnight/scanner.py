@@ -6,7 +6,7 @@ import fnmatch
 from pathlib import Path
 
 from .config import DetectionPattern
-from .detection import find_candidates, mask_secret
+from .detection import find_candidates_in_text, mask_secret
 
 
 SUPPORTED_EXTENSIONS = {
@@ -117,20 +117,19 @@ def scan_directory(
                 result.errors.append({"path": relative, "reason": exc.strerror or "access error"})
                 continue
 
-            for line_number, line_text in enumerate(content.splitlines(), start=1):
-                for candidate in find_candidates(
-                    line_text,
-                    line_number,
-                    custom_patterns,
-                    allow_unquoted=_allows_unquoted_credentials(path),
-                ):
-                    result.findings.append(
-                        Finding(
-                            relative,
-                            candidate.line,
-                            candidate.secret_type,
-                            candidate.confidence,
-                            mask_secret(candidate.value),
-                        )
+            for candidate in find_candidates_in_text(
+                content,
+                custom_patterns,
+                allow_unquoted=_allows_unquoted_credentials(path),
+                allow_block_scalars=_allows_unquoted_credentials(path),
+            ):
+                result.findings.append(
+                    Finding(
+                        relative,
+                        candidate.line,
+                        candidate.secret_type,
+                        candidate.confidence,
+                        mask_secret(candidate.value),
                     )
+                )
     return result
