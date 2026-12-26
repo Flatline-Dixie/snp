@@ -129,12 +129,12 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="silent-night",
-        description="Scan local source files or passively inspect authorized website source.",
+        description="Scan local source files or inspect authorized website source.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     local = commands.add_parser("scan", help="scan a local directory")
     _add_local_options(local)
-    web = commands.add_parser("web", help="passively scan an authorized website")
+    web = commands.add_parser("web", help="scan an authorized website")
     _add_web_options(web)
     audit = commands.add_parser("audit", help="run all passive checks for an authorized website")
     _add_web_options(audit)
