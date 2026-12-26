@@ -101,9 +101,9 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--probe-max",
         type=int,
-        default=60,
+        default=None,
         metavar="COUNT",
-        help="maximum candidate paths to probe (default: 60)",
+        help="maximum candidate paths to probe (default: no limit)",
     )
     parser.add_argument(
         "--probe-concurrency",
@@ -116,7 +116,7 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
         "--probe-wordlist",
         type=Path,
         metavar="PATH",
-        help="append newline-separated paths to the default probe list",
+        help="append newline-separated base-relative paths to the default probe list",
     )
     parser.add_argument("--min-confidence", type=float, default=0.0, metavar="0..1")
     parser.add_argument(
@@ -197,8 +197,8 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.error("--max-bytes and --max-resources must be positive")
     if args.retries < 0:
         parser.error("--retries must not be negative")
-    if args.probe_max < 1 or args.probe_concurrency < 1:
-        parser.error("--probe-max and --probe-concurrency must be positive")
+    if (args.probe_max is not None and args.probe_max < 1) or args.probe_concurrency < 1:
+        parser.error("--probe-max must be positive when set; --probe-concurrency must be positive")
     try:
         if args.probe_wordlist and not args.probe:
             parser.error("--probe-wordlist requires --probe")

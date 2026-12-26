@@ -28,9 +28,9 @@ silent-night scan ./project --format csv --exclude vendor --exclude "generated/*
 
 The previous `silent-night ./project` invocation remains supported. Local scanning covers Python, JavaScript/TypeScript, C/C++, Java, Go, PHP, Ruby, Bash, PowerShell, JSON, YAML, TOML, XML, INI, and `.env` files. `.git`, `node_modules`, `.venv`, `venv`, and `build` are excluded by default. Files larger than 2 MiB, binary files, and non-UTF-8 files are skipped; use `--max-file-size BYTES` to change the size limit.
 
-## Passive website scanning
+## Website scanning
 
-Only scan websites and hosts you own or are explicitly authorized to assess. By default, website commands fetch the entered URL and same-origin linked resources. An additional host must be explicitly allow-listed, and every redirect is checked again before connecting.
+Only scan websites and hosts you own or are explicitly authorized to assess. By default, website commands fetch the entered URL and same-origin linked resources. `--probe` is the exception: it is off by default and adds requests for common paths. An additional host must be explicitly allow-listed, and every redirect is checked again before connecting.
 
 ```bash
 silent-night web https://example.com
@@ -64,13 +64,13 @@ Private, loopback, link-local, multicast, reserved, and unspecified destinations
 
 Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. `--ua` selects a built-in User-Agent preset; `--accept-encoding` can request identity, gzip, or deflate responses; and `--retries` controls retries after connection failures (default: none).
 
-`--probe` opts into GET requests for common well-known paths and, optionally, extra paths from a newline-separated `--probe-wordlist` file. Its path budget is independent of `--max-resources`; `--probe-max` caps the combined built-in and custom paths (default: 60), while `--probe-concurrency` sets the worker count (default: 4). Probing can add roughly 60 path requests plus two random-path requests for soft-404 baselining, before redirects and retries. It sends requests to guarded paths too; 401/403 responses are reported as guarded without inspecting their bodies. A catch-all site can still confuse soft-404 heuristics, so verify hits against the site's actual behavior before treating them as exposed files. Probing is off by default. With `inspect --probe`, matching responses are included in the displayed source.
+`--probe` opts into GET requests for common well-known paths and, optionally, extra paths from a newline-separated `--probe-wordlist` file. Wordlist entries are relative to the fetched page's directory; leading slashes are stripped. Its path budget is independent of `--max-resources`; `--probe-max` caps the combined built-in and custom paths when set (unlimited by default), while `--probe-concurrency` sets the worker count (default: 4). Probing can add roughly 60 built-in path requests, plus all custom paths and two random-path requests for soft-404 baselining, before redirects and retries. It sends requests to guarded paths too; 401/403 responses are reported as guarded without inspecting their bodies. A catch-all site can still confuse soft-404 heuristics, so verify hits against the site's actual behavior before treating them as exposed files. With `inspect --probe`, matching responses are included in the displayed source.
 
 URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
 
 `web` and `audit` also report passive response observations: missing security headers, weak cookie flags, publicly referenced source maps, server/framework version banners, and forms submitting over HTTP. These are labeled **Observation**, not proof of a vulnerability, and each includes a manual verification suggestion. The scanner inventories API endpoints, internal hostnames, email addresses, and developer comments in retrieved source with resource and line. It never requests discovered endpoints.
 
-`audit` combines secret findings and observations, sorting terminal output by severity. Use it only against authorized targets; it does not probe endpoints, submit forms, or execute source.
+`audit` combines secret findings and observations, sorting terminal output by severity. Use it only against authorized targets; it does not request discovered endpoints, submit forms, or execute source.
 
 For `scan` and `web`, exit status is `0` when there are no secret findings, `1` when at least one secret finding is reported, and `2` when an error prevents a complete scan. Observations and source disclosures are informational and do not change that status. `audit` follows the same status convention.
 

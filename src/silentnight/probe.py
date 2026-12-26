@@ -59,10 +59,10 @@ def _spec(path: str, kind: str, severity: str, note: str) -> ProbeSpec:
 
 
 def load_probe_wordlist(path: Path) -> tuple[ProbeSpec, ...]:
-    """Read newline-separated paths as generic probe candidates."""
+    """Read newline-separated paths as generic, base-relative probe candidates."""
     entries: list[ProbeSpec] = []
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        candidate = line.strip()
+        candidate = line.strip().lstrip("/")
         if not candidate or candidate.startswith("#"):
             continue
         parts = urlsplit(candidate)
@@ -292,18 +292,18 @@ def probe_wellknown(
     page_url: str,
     fetcher: SafeFetcher,
     *,
-    max_resources: int = 60,
+    max_resources: int | None = None,
     concurrency: int = 4,
     wordlist: tuple[ProbeSpec, ...] = DEFAULT_WORDLIST,
 ) -> ProbeResult:
     """Probe well-known paths and return confirmed hits as scannable resources."""
-    if max_resources < 1 or concurrency < 1:
-        raise ValueError("max_resources and concurrency must be positive")
+    if (max_resources is not None and max_resources < 1) or concurrency < 1:
+        raise ValueError("max_resources must be positive when set; concurrency must be positive")
 
     page_url = _probe_base_url(page_url)
 
     result = ProbeResult()
-    specs = wordlist[:max_resources]
+    specs = wordlist if max_resources is None else wordlist[:max_resources]
     digests, lengths = _baseline(fetcher, page_url)
     result.soft_404 = bool(digests)
 

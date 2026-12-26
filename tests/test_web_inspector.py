@@ -617,7 +617,7 @@ def test_probe_cli_has_independent_path_and_concurrency_budgets(
 ) -> None:
     from silentnight import cli
 
-    observed: list[tuple[int, int]] = []
+    observed: list[tuple[int | None, int, tuple[ProbeSpec, ...]]] = []
     mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
 
     def recording_probe(_url, _fetcher, *, max_resources, concurrency, wordlist):
@@ -639,7 +639,7 @@ def test_probe_cli_has_independent_path_and_concurrency_budgets(
     )
 
     assert status == 0
-    assert observed == [(60, 4, DEFAULT_WORDLIST)]
+    assert observed == [(None, 4, DEFAULT_WORDLIST)]
 
 
 def test_probe_cli_appends_custom_wordlist_and_caps_combined_paths(
@@ -649,11 +649,11 @@ def test_probe_cli_appends_custom_wordlist_and_caps_combined_paths(
 ) -> None:
     from silentnight import cli
 
-    observed: list[tuple[int, tuple[ProbeSpec, ...]]] = []
+    observed: list[tuple[int | None, tuple[ProbeSpec, ...]]] = []
     mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
     custom_wordlist = tmp_path / "paths.txt"
     custom_wordlist.write_text(
-        "# extra paths\ncustom/admin\n\ncustom/health\n",
+        "# extra paths\n/custom/admin\n\ncustom/health\n",
         encoding="utf-8",
     )
 
@@ -662,15 +662,12 @@ def test_probe_cli_appends_custom_wordlist_and_caps_combined_paths(
         return ProbeResult()
 
     monkeypatch.setattr(cli, "probe_wellknown", recording_probe)
-    probe_max = len(DEFAULT_WORDLIST) + 1
     status = main(
         [
             "web",
             mock_site.base_url + "/",
             "--local-lab",
             "--probe",
-            "--probe-max",
-            str(probe_max),
             "--probe-wordlist",
             str(custom_wordlist),
             "--request-delay",
@@ -680,7 +677,7 @@ def test_probe_cli_appends_custom_wordlist_and_caps_combined_paths(
 
     custom_specs = observed[0][1][len(DEFAULT_WORDLIST):]
     assert status == 0
-    assert observed[0][0] == probe_max
+    assert observed[0][0] is None
     assert [spec.path for spec in custom_specs] == ["custom/admin", "custom/health"]
     assert all(spec.kind == "custom" for spec in custom_specs)
 
@@ -704,17 +701,30 @@ def test_probe_uses_full_default_wordlist_and_accepts_binary_ds_store() -> None:
             return FetchedResponse(url, body, content_type)
 
     fetcher = RecordingFetcher()
-    custom_spec = ProbeSpec("custom/path", "custom", "medium", "custom path")
+    custom_specs = (
+        ProbeSpec("custom/path", "custom", "medium", "custom path"),
+        ProbeSpec("custom/other", "custom", "medium", "custom path"),
+    )
     result = probe_wellknown(
         "http://example.test/",
         fetcher,
-        max_resources=len(DEFAULT_WORDLIST) + 1,
-        wordlist=(*DEFAULT_WORDLIST, custom_spec),
+        wordlist=(*DEFAULT_WORDLIST, *custom_specs),
     )
 
-    assert result.attempted == len(DEFAULT_WORDLIST) + 1
+    assert result.attempted == len(DEFAULT_WORDLIST) + len(custom_specs)
     assert any(url.endswith("/crossdomain.xml") for url in fetcher.urls)
     assert any(url.endswith("/custom/path") for url in fetcher.urls)
+    assert any(url.endswith("/custom/other") for url in fetcher.urls)
+    capped_fetcher = RecordingFetcher()
+    capped_result = probe_wellknown(
+        "http://example.test/",
+        capped_fetcher,
+        max_resources=len(DEFAULT_WORDLIST) + 1,
+        wordlist=(*DEFAULT_WORDLIST, *custom_specs),
+    )
+    assert capped_result.attempted == len(DEFAULT_WORDLIST) + 1
+    assert any(url.endswith("/custom/path") for url in capped_fetcher.urls)
+    assert not any(url.endswith("/custom/other") for url in capped_fetcher.urls)
     ds_store = next(item for item in result.resources if item.kind == "listing")
     assert ds_store.raw_bytes == b"\x00\x00\x00\x01Bud1data"
 
