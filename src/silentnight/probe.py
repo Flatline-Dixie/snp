@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
+from pathlib import Path
 import re
 import secrets
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -23,6 +24,7 @@ _INFO_PAGE = re.compile(
     r"(?is)(?:phpinfo\s*\(\)|Apache (?:Server )?Status|Apache Server Information|"
     r"<title[^>]*>\s*Adminer\b|Adminer \d|sf-toolbar|Symfony Profiler)"
 )
+_FILE_LIKE_SEGMENT = re.compile(r"[^/]*[A-Za-z][^/]*\.[A-Za-z]{1,5}")
 _BINARY_TYPES = (
     "application/zip",
     "application/gzip",
@@ -54,6 +56,22 @@ class ProbeResult:
 
 def _spec(path: str, kind: str, severity: str, note: str) -> ProbeSpec:
     return ProbeSpec(path, kind, severity, note)
+
+
+def load_probe_wordlist(path: Path) -> tuple[ProbeSpec, ...]:
+    """Read newline-separated paths as generic probe candidates."""
+    entries: list[ProbeSpec] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        candidate = line.strip()
+        if not candidate or candidate.startswith("#"):
+            continue
+        parts = urlsplit(candidate)
+        if parts.scheme or parts.netloc:
+            raise ValueError(f"probe wordlist line {line_number} must contain a path, not a URL")
+        entries.append(
+            _spec(candidate, "custom", "medium", "Custom probe path responded")
+        )
+    return tuple(entries)
 
 
 DEFAULT_WORDLIST: tuple[ProbeSpec, ...] = (
@@ -151,7 +169,12 @@ def _is_soft_404(body: bytes, content_type: str, digests: set[str], lengths: lis
     reference = sum(lengths) / len(lengths)
     if reference <= 0:
         return False
-    tolerance = max(3, reference * 0.01) if reference < 1024 else max(8, reference * 0.02)
+    if reference < 128:
+        tolerance = max(1, reference * 0.01)
+    elif reference < 1024:
+        tolerance = max(3, reference * 0.01)
+    else:
+        tolerance = max(8, reference * 0.02)
     return abs(len(body) - reference) <= tolerance
 
 
@@ -199,6 +222,8 @@ def _looks_real(spec: ProbeSpec, body: bytes, content_type: str, status: int) ->
         return True
 
     if _SQL_ERROR.search(text):
+        return True
+    if spec.kind == "custom":
         return True
     if spec.kind == "info" and (
         _INFO_PAGE.search(text) or _DIRECTORY_LISTING.search(text[:4096])
@@ -257,7 +282,7 @@ def _probe_base_url(page_url: str) -> str:
         tail = base_path.rsplit("/", 1)[-1]
         base_path = (
             base_path + "/"
-            if "." not in tail
+            if not _FILE_LIKE_SEGMENT.fullmatch(tail)
             else base_path.rsplit("/", 1)[0] + "/"
         )
     return urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))

@@ -573,6 +573,44 @@ def test_probe_cli_discovers_paths_relative_to_page_directory_and_keeps_observat
     assert wellknown[0]["resource_url"].endswith("/panel/.env")
 
 
+def test_probe_uses_redirected_page_url_for_relative_paths(
+    mock_site: MockSite,
+    tmp_path: Path,
+) -> None:
+    mock_site.routes["/"] = (302, {"Location": "/app/"}, b"", 0)
+    mock_site.routes["/app/"] = (200, {"Content-Type": "text/html"}, b"<html/>", 0)
+    mock_site.routes["/app/.env"] = (
+        200,
+        {"Content-Type": "text/plain"},
+        b"PASSWORD=RedirectedEnvSecret-42",
+        0,
+    )
+    output = tmp_path / "redirect-probe.json"
+
+    status = main(
+        [
+            "web",
+            mock_site.base_url + "/",
+            "--local-lab",
+            "--probe",
+            "--probe-max",
+            "1",
+            "--probe-concurrency",
+            "1",
+            "--request-delay",
+            "0.05",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert status == 0
+    assert "/app/.env" in mock_site.requests
+    assert "/.env" not in mock_site.requests
+
+
 def test_probe_cli_has_independent_path_and_concurrency_budgets(
     mock_site: MockSite,
     monkeypatch,
@@ -582,8 +620,8 @@ def test_probe_cli_has_independent_path_and_concurrency_budgets(
     observed: list[tuple[int, int]] = []
     mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
 
-    def recording_probe(_url, _fetcher, *, max_resources, concurrency):
-        observed.append((max_resources, concurrency))
+    def recording_probe(_url, _fetcher, *, max_resources, concurrency, wordlist):
+        observed.append((max_resources, concurrency, wordlist))
         return ProbeResult()
 
     monkeypatch.setattr(cli, "probe_wellknown", recording_probe)
@@ -601,7 +639,50 @@ def test_probe_cli_has_independent_path_and_concurrency_budgets(
     )
 
     assert status == 0
-    assert observed == [(60, 4)]
+    assert observed == [(60, 4, DEFAULT_WORDLIST)]
+
+
+def test_probe_cli_appends_custom_wordlist_and_caps_combined_paths(
+    mock_site: MockSite,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from silentnight import cli
+
+    observed: list[tuple[int, tuple[ProbeSpec, ...]]] = []
+    mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
+    custom_wordlist = tmp_path / "paths.txt"
+    custom_wordlist.write_text(
+        "# extra paths\ncustom/admin\n\ncustom/health\n",
+        encoding="utf-8",
+    )
+
+    def recording_probe(_url, _fetcher, *, max_resources, concurrency, wordlist):
+        observed.append((max_resources, wordlist))
+        return ProbeResult()
+
+    monkeypatch.setattr(cli, "probe_wellknown", recording_probe)
+    probe_max = len(DEFAULT_WORDLIST) + 1
+    status = main(
+        [
+            "web",
+            mock_site.base_url + "/",
+            "--local-lab",
+            "--probe",
+            "--probe-max",
+            str(probe_max),
+            "--probe-wordlist",
+            str(custom_wordlist),
+            "--request-delay",
+            "0.05",
+        ]
+    )
+
+    custom_specs = observed[0][1][len(DEFAULT_WORDLIST):]
+    assert status == 0
+    assert observed[0][0] == probe_max
+    assert [spec.path for spec in custom_specs] == ["custom/admin", "custom/health"]
+    assert all(spec.kind == "custom" for spec in custom_specs)
 
 
 def test_probe_uses_full_default_wordlist_and_accepts_binary_ds_store() -> None:
@@ -623,14 +704,17 @@ def test_probe_uses_full_default_wordlist_and_accepts_binary_ds_store() -> None:
             return FetchedResponse(url, body, content_type)
 
     fetcher = RecordingFetcher()
+    custom_spec = ProbeSpec("custom/path", "custom", "medium", "custom path")
     result = probe_wellknown(
         "http://example.test/",
         fetcher,
-        max_resources=60,
+        max_resources=len(DEFAULT_WORDLIST) + 1,
+        wordlist=(*DEFAULT_WORDLIST, custom_spec),
     )
 
-    assert result.attempted == len(DEFAULT_WORDLIST)
+    assert result.attempted == len(DEFAULT_WORDLIST) + 1
     assert any(url.endswith("/crossdomain.xml") for url in fetcher.urls)
+    assert any(url.endswith("/custom/path") for url in fetcher.urls)
     ds_store = next(item for item in result.resources if item.kind == "listing")
     assert ds_store.raw_bytes == b"\x00\x00\x00\x01Bud1data"
 
@@ -670,6 +754,18 @@ def test_exact_350_byte_soft_404_is_rejected() -> None:
     assert _is_soft_404(body, "text/plain", {_digest(body)}, [350, 350])
 
 
+def test_43_byte_resource_survives_40_byte_soft_404_tolerance() -> None:
+    baseline = b"Not found".ljust(40, b".")
+    real_env = b"PASSWORD=real".ljust(43, b"x")
+
+    assert not _is_soft_404(
+        real_env,
+        "text/plain",
+        {_digest(baseline)},
+        [len(baseline), len(baseline)],
+    )
+
+
 @pytest.mark.parametrize(
     ("kind", "body", "content_type"),
     [
@@ -701,6 +797,11 @@ def test_probe_soft_404_flag_accepts_varying_baseline_lengths(monkeypatch) -> No
     result = probe_wellknown("http://example.test/panel", object(), wordlist=())
 
     assert result.soft_404 is True
+
+
+def test_probe_base_url_handles_file_names_and_dotted_directories() -> None:
+    assert _probe_base_url("http://example.test/index.php") == "http://example.test/"
+    assert _probe_base_url("http://example.test:8080/v1.2") == "http://example.test:8080/v1.2/"
 
 
 def test_custom_configuration_loads_explicit_additional_hosts(tmp_path: Path) -> None:

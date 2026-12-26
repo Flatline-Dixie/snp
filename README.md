@@ -38,6 +38,7 @@ silent-night web https://example.com --format json
 silent-night web https://example.com --output report.json
 silent-night web https://example.com --allow-host static.example.com --format csv
 silent-night web https://example.com --probe
+silent-night web https://example.com --probe --probe-wordlist extra-paths.txt
 silent-night web example.com
 silent-night web 127.0.0.1 --local-lab
 silent-night audit https://example.com
@@ -61,7 +62,11 @@ The file must have a valid `YYYY-MM-DD` expiry date that has not passed. A suppl
 
 Private, loopback, link-local, multicast, reserved, and unspecified destinations are blocked by default. Use `--local-lab` only for an authorized local test environment; it does not expand the host scope. Redirect destinations receive the same scope and IP-address checks. Validated DNS addresses are pinned for each connection to prevent a second DNS lookup from changing the destination.
 
-Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. `--ua` selects a built-in User-Agent preset; `--accept-encoding` can request identity, gzip, or deflate responses; and `--retries` controls retries after connection failures (default: none). `--probe` opts into additional GET requests for common well-known paths, capped separately by `--probe-max` (default: 60) and `--probe-concurrency` (default: 4), plus two random-path requests used to recognize soft 404s. These options are off by default because probing expands the request surface. With `inspect --probe`, matching responses are included in the displayed source. URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
+Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. `--ua` selects a built-in User-Agent preset; `--accept-encoding` can request identity, gzip, or deflate responses; and `--retries` controls retries after connection failures (default: none).
+
+`--probe` opts into GET requests for common well-known paths and, optionally, extra paths from a newline-separated `--probe-wordlist` file. Its path budget is independent of `--max-resources`; `--probe-max` caps the combined built-in and custom paths (default: 60), while `--probe-concurrency` sets the worker count (default: 4). Probing can add roughly 60 path requests plus two random-path requests for soft-404 baselining, before redirects and retries. It sends requests to guarded paths too; 401/403 responses are reported as guarded without inspecting their bodies. A catch-all site can still confuse soft-404 heuristics, so verify hits against the site's actual behavior before treating them as exposed files. Probing is off by default. With `inspect --probe`, matching responses are included in the displayed source.
+
+URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
 
 `web` and `audit` also report passive response observations: missing security headers, weak cookie flags, publicly referenced source maps, server/framework version banners, and forms submitting over HTTP. These are labeled **Observation**, not proof of a vulnerability, and each includes a manual verification suggestion. The scanner inventories API endpoints, internal hostnames, email addresses, and developer comments in retrieved source with resource and line. It never requests discovered endpoints.
 

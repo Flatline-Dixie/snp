@@ -18,7 +18,13 @@ from .web_reporting import write_web_report, write_web_report_file
 from .web_scanner import scan_disclosures, scan_observations, scan_resources
 from .web_models import WebScanResult
 from .resource_discovery import retrieve_resources
-from .probe import ProbeResult, probe_wellknown
+from .probe import (
+    DEFAULT_WORDLIST,
+    ProbeResult,
+    ProbeSpec,
+    load_probe_wordlist,
+    probe_wellknown,
+)
 
 
 def _add_local_options(parser: argparse.ArgumentParser) -> None:
@@ -106,6 +112,12 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
         metavar="COUNT",
         help="concurrent probe workers (default: 4)",
     )
+    parser.add_argument(
+        "--probe-wordlist",
+        type=Path,
+        metavar="PATH",
+        help="append newline-separated paths to the default probe list",
+    )
     parser.add_argument("--min-confidence", type=float, default=0.0, metavar="0..1")
     parser.add_argument(
         "--scope-file",
@@ -188,6 +200,13 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.probe_max < 1 or args.probe_concurrency < 1:
         parser.error("--probe-max and --probe-concurrency must be positive")
     try:
+        if args.probe_wordlist and not args.probe:
+            parser.error("--probe-wordlist requires --probe")
+        probe_wordlist = (
+            (*DEFAULT_WORDLIST, *load_probe_wordlist(args.probe_wordlist))
+            if args.probe_wordlist
+            else DEFAULT_WORDLIST
+        )
         initial_url, is_bare_target = _normalize_target(args.url)
         patterns = load_custom_patterns(args.config)
         configured_hosts = load_allowed_hosts(args.config)
@@ -232,6 +251,7 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         url_scope,
         allowed_hosts,
         args,
+        probe_wordlist,
     )
     if probe_result:
         existing_resources = {
@@ -324,6 +344,7 @@ def _retrieve_with_fallback(
     initial_scope: URLScope,
     allowed_hosts: set[str],
     args: argparse.Namespace,
+    probe_wordlist: tuple[ProbeSpec, ...],
 ) -> tuple[WebScanResult, str, ProbeResult | None]:
     fetcher_options = {
         "timeout": args.timeout,
@@ -345,12 +366,18 @@ def _retrieve_with_fallback(
         for error in result.errors
     )
     if not is_bare_target or result.resources or not result.errors or certificate_error:
+        probe_target = (
+            result.resources[0].fetch_url
+            if result.resources and result.resources[0].fetch_url
+            else initial_url
+        )
         probe_result = (
             probe_wellknown(
-                initial_url,
+                probe_target,
                 fetcher,
                 max_resources=args.probe_max,
                 concurrency=args.probe_concurrency,
+                wordlist=probe_wordlist,
             )
             if args.probe and result.resources
             else None
@@ -374,12 +401,18 @@ def _retrieve_with_fallback(
         max_resources=args.max_resources,
     )
     if fallback_result.resources:
+        probe_target = (
+            fallback_result.resources[0].fetch_url
+            if fallback_result.resources[0].fetch_url
+            else fallback_url
+        )
         probe_result = (
             probe_wellknown(
-                fallback_url,
+                probe_target,
                 fallback_fetcher,
                 max_resources=args.probe_max,
                 concurrency=args.probe_concurrency,
+                wordlist=probe_wordlist,
             )
             if args.probe
             else None
