@@ -59,6 +59,11 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
         help="explicitly authorize an additional host (repeatable)",
     )
     parser.add_argument("--local-lab", action="store_true", help="allow private/loopback destinations")
+    parser.add_argument(
+        "--allow-credential-urls",
+        action="store_true",
+        help="fetch URLs carrying credentials or credential-like path/query data",
+    )
     parser.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS")
     parser.add_argument("--request-delay", type=float, default=0.2, metavar="SECONDS")
     parser.add_argument("--max-bytes", type=int, default=2 * 1024 * 1024, metavar="BYTES")
@@ -127,11 +132,11 @@ def _scan_local(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
 
 
 def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    output_format = args.format or (
-        args.output.suffix.lower().lstrip(".")
-        if args.output and args.output.suffix.lower() in {".json", ".csv"}
-        else "terminal"
+    suffix = args.output.suffix.lower() if args.output else ""
+    file_format = args.format or (
+        suffix.lstrip(".") if suffix in {".json", ".csv"} else "terminal"
     )
+    display_terminal = args.format in {None, "terminal"}
     if not 0 <= args.min_confidence <= 1:
         parser.error("--min-confidence must be between 0 and 1")
     if args.timeout <= 0:
@@ -173,6 +178,7 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             initial_url,
             allowed_hosts=allowed_hosts,
             allow_local_networks=args.local_lab,
+            allow_credential_urls=args.allow_credential_urls,
         )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -206,9 +212,9 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 return 1
             print(f"Saved {len(written)} public source file(s) to {args.save}", file=sys.stderr)
 
-        if output_format == "terminal":
-            if args.output and not _write_report(result, output_format, args.output):
-                return 1
+        if args.output and not _write_report(result, file_format, args.output):
+            return 1
+        if display_terminal:
             render_sources(
                 result.resources,
                 search=args.search,
@@ -217,10 +223,10 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             )
             if args.scan or args.output:
                 render_findings(result.findings)
-        elif not _write_report(result, output_format, args.output):
+        elif not args.output and not _write_report(result, file_format, None):
             return 1
     else:
-        if not _write_report(result, output_format, args.output):
+        if not _write_report(result, file_format, args.output):
             return 2 if args.command in {"web", "audit"} else 1
 
     for error in result.errors:
@@ -285,6 +291,7 @@ def _retrieve_with_fallback(
         fallback_url,
         allowed_hosts=allowed_hosts,
         allow_local_networks=args.local_lab,
+        allow_credential_urls=args.allow_credential_urls,
     )
     fallback_fetcher = SafeFetcher(
         fallback_scope,

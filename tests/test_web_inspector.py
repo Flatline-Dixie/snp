@@ -28,6 +28,7 @@ class MockSite:
     base_url: str
     routes: dict[str, tuple[int, dict[str, str], bytes, float]] = field(default_factory=dict)
     requests: list[str] = field(default_factory=list)
+    authorization_headers: list[str | None] = field(default_factory=list)
     request_times: list[float] = field(default_factory=list)
 
 
@@ -38,6 +39,7 @@ def mock_site():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             site.requests.append(self.path)
+            site.authorization_headers.append(self.headers.get("Authorization"))
             site.request_times.append(time.monotonic())
             status, headers, body, delay = site.routes.get(
                 self.path,
@@ -105,6 +107,50 @@ def test_credential_path_is_not_requested_or_exposed() -> None:
         scope.validate(secret_url)
     assert "PathSecretValue" not in display_url(secret_url)
     assert "AbCdEf1234" not in display_url("https://example.com/api-key=AbCdEf1234/app.js")
+
+
+def test_credential_urls_send_basic_auth_when_explicitly_allowed(mock_site: MockSite) -> None:
+    url = f"{mock_site.base_url.replace('://', '://user:pass@')}/private?token=QuerySecret123"
+    mock_site.routes["/private?token=QuerySecret123"] = (
+        200,
+        {"Content-Type": "text/plain"},
+        b"source",
+        0,
+    )
+    scope = URLScope(url, allow_local_networks=True, allow_credential_urls=True)
+    fetcher = SafeFetcher(scope, request_delay=0.05)
+
+    response = fetcher.fetch(url)
+
+    assert response.body == b"source"
+    assert mock_site.authorization_headers == ["Basic dXNlcjpwYXNz"]
+    assert "user:pass" not in fetcher._display(url)
+    assert "QuerySecret123" in fetcher._display(url)
+
+
+def test_inspect_cli_allows_credential_urls(mock_site: MockSite, capsys) -> None:
+    url = f"{mock_site.base_url.replace('://', '://user:pass@')}/private?token=QuerySecret123"
+    mock_site.routes["/private?token=QuerySecret123"] = (
+        200,
+        {"Content-Type": "text/plain"},
+        b"source",
+        0,
+    )
+
+    status = main(
+        [
+            "inspect",
+            url,
+            "--local-lab",
+            "--allow-credential-urls",
+            "--request-delay",
+            "0.05",
+        ]
+    )
+    capsys.readouterr()
+
+    assert status == 0
+    assert mock_site.authorization_headers == ["Basic dXNlcjpwYXNz"]
 
 
 def test_redirects_are_checked_against_authorized_scope(mock_site: MockSite) -> None:

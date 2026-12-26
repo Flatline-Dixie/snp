@@ -1,6 +1,7 @@
 """Website URL, scope, and destination-address validation."""
 
 from dataclasses import dataclass, field
+import base64
 import ipaddress
 import re
 import socket
@@ -29,6 +30,7 @@ class ValidatedURL:
     port: int
     request_target: str = field(repr=False)
     addresses: tuple[str, ...]
+    authorization: str | None = field(repr=False, default=None)
 
 
 def normalize_host(host: str) -> str:
@@ -42,8 +44,8 @@ def normalize_host(host: str) -> str:
         raise URLValidationError("host name is invalid") from exc
 
 
-def display_url(url: str) -> str:
-    """Remove credentials, query values, and fragments from a displayed URL."""
+def display_url(url: str, *, redact: bool = True) -> str:
+    """Remove credentials and, when redacting, query values and secret-like path parts."""
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
@@ -55,6 +57,10 @@ def display_url(url: str) -> str:
             port = None
         default_port = 443 if parts.scheme.lower() == "https" else 80
         authority = host if port in (None, default_port) else f"{host}:{port}"
+        if not redact:
+            return urlunsplit(
+                (parts.scheme.lower(), authority, parts.path, parts.query, "")
+            )
         query = "[redacted]" if parts.query else ""
         path_parts = parts.path.split("/")
         redacted_path: list[str] = []
@@ -111,22 +117,26 @@ class URLScope:
         *,
         allowed_hosts: set[str] | None = None,
         allow_local_networks: bool = False,
+        allow_credential_urls: bool = False,
     ) -> None:
         self._allowed_hosts = {
             normalize_host(host) for host in (allowed_hosts or set())
         }
         self._allow_local_networks = allow_local_networks
+        self._allow_credential_urls = allow_credential_urls
         self._origin = self._parse_origin(start_url)
 
-    @staticmethod
-    def _parse_origin(url: str) -> tuple[str, str, int]:
-        parts = URLScope._parse_url(url)
+    @property
+    def allow_credential_urls(self) -> bool:
+        return self._allow_credential_urls
+
+    def _parse_origin(self, url: str) -> tuple[str, str, int]:
+        parts = self._parse_url(url)
         host = normalize_host(parts.hostname or "")
         port = parts.port
         return parts.scheme.lower(), host, port if port is not None else (443 if parts.scheme.lower() == "https" else 80)
 
-    @staticmethod
-    def _parse_url(url: str) -> SplitResult:
+    def _parse_url(self, url: str) -> SplitResult:
         try:
             parts = urlsplit(url)
             scheme = parts.scheme.lower()
@@ -136,12 +146,18 @@ class URLScope:
             raise URLValidationError("URL is malformed") from exc
         if scheme not in {"http", "https"}:
             raise URLValidationError("only http and https URLs are supported")
-        if not hostname or parts.username is not None or parts.password is not None:
-            raise URLValidationError("URL must have a host and must not contain credentials")
+        if not hostname:
+            raise URLValidationError("URL must have a host")
+        if (
+            parts.username is not None or parts.password is not None
+        ) and not self._allow_credential_urls:
+            raise URLValidationError("URL must not contain credentials")
         if any(ord(character) < 32 for character in url):
             raise URLValidationError("URL contains invalid control characters")
-        if has_credential_material(url):
-            raise URLValidationError("URLs with credential-like path or query data are not fetched")
+        if not self._allow_credential_urls and has_credential_material(url):
+            raise URLValidationError(
+                "URLs with credential-like path or query data are not fetched"
+            )
         return parts
 
     def validate(self, url: str) -> ValidatedURL:
@@ -157,6 +173,13 @@ class URLScope:
         origin = (scheme, hostname, port)
         if origin != self._origin and hostname not in self._allowed_hosts:
             raise URLValidationError("resource host is outside the authorized scope")
+
+        authorization: str | None = None
+        if parts.username is not None:
+            raw = unquote(parts.username)
+            if parts.password is not None:
+                raw += f":{unquote(parts.password)}"
+            authorization = "Basic " + base64.b64encode(raw.encode("utf-8")).decode("ascii")
 
         try:
             literal_address = ipaddress.ip_address(hostname)
@@ -201,4 +224,6 @@ class URLScope:
         target_path = quote(path, safe="/%:@!$&'()*+,;=-._~")
         target_query = quote(parts.query, safe="/?@!$&'()*+,;=:-._~%")
         target = target_path + (f"?{target_query}" if target_query else "")
-        return ValidatedURL(clean_url, scheme, hostname, port, target, addresses)
+        return ValidatedURL(
+            clean_url, scheme, hostname, port, target, addresses, authorization
+        )

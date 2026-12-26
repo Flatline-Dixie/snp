@@ -1,6 +1,6 @@
 # Silent Night
 
-Silent Night is a read-only Python CLI for finding likely hardcoded credentials in local source/configuration files and inspecting public website source. It does not execute scanned code, authenticate, submit forms, or upload source contents. Website requests are simple, rate-limited `GET`s; discovered credentials are never sent in requests. Secret evidence is masked, and reports never contain fetched source bodies.
+Silent Night is a read-only Python CLI for finding likely hardcoded credentials in local source/configuration files and inspecting public website source. It does not execute scanned code, submit forms, or upload source contents. Website requests are simple, rate-limited `GET`s; discovered credentials are never sent in requests. URL-supplied credentials are only sent when explicitly enabled with `--allow-credential-urls`. Secret evidence is masked, and reports never contain fetched source bodies.
 
 ## Installation
 
@@ -60,7 +60,7 @@ The file must have a valid `YYYY-MM-DD` expiry date that has not passed. A suppl
 
 Private, loopback, link-local, multicast, reserved, and unspecified destinations are blocked by default. Use `--local-lab` only for an authorized local test environment; it does not expand the host scope. Redirect destinations receive the same scope and IP-address checks. Validated DNS addresses are pinned for each connection to prevent a second DNS lookup from changing the destination.
 
-Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. URLs that appear to contain credential material in their path or query are not fetched, and query values are redacted in displayed resource URLs.
+Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
 
 `web` and `audit` also report passive response observations: missing security headers, weak cookie flags, publicly referenced source maps, server/framework version banners, and forms submitting over HTTP. These are labeled **Observation**, not proof of a vulnerability, and each includes a manual verification suggestion. The scanner inventories API endpoints, internal hostnames, email addresses, and developer comments in retrieved source with resource and line. It never requests discovered endpoints.
 

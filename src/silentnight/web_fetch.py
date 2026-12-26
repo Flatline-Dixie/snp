@@ -137,8 +137,12 @@ class SafeFetcher:
         self.accept_encoding = accept_encoding
         self.insecure = insecure
         self.retries = retries
+        self.redact = not scope.allow_credential_urls
         self._last_request = 0.0
         self._lock = threading.Lock()
+
+    def _display(self, url: str) -> str:
+        return display_url(url, redact=self.redact)
 
     def _throttle(self) -> None:
         """Wait out the minimum interval; safe across worker threads."""
@@ -156,30 +160,30 @@ class SafeFetcher:
             try:
                 destination = self.scope.validate(current_url)
             except URLValidationError as exc:
-                raise WebFetchError(f"{display_url(current_url)}: {exc}") from exc
+                raise WebFetchError(f"{self._display(current_url)}: {exc}") from exc
             if destination.url in visited:
-                raise WebFetchError(f"{display_url(destination.url)}: redirect loop detected")
+                raise WebFetchError(f"{self._display(destination.url)}: redirect loop detected")
             visited.add(destination.url)
             status, headers, body = self._request(destination)
             if status in self._REDIRECT_STATUSES:
                 location = headers.get("Location")
                 if not location:
-                    raise WebFetchError(f"{display_url(destination.url)}: redirect has no Location")
+                    raise WebFetchError(f"{self._display(destination.url)}: redirect has no Location")
                 if redirect_count == self.max_redirects:
-                    raise WebFetchError(f"{display_url(destination.url)}: redirect limit exceeded")
+                    raise WebFetchError(f"{self._display(destination.url)}: redirect limit exceeded")
                 current_url = urljoin(destination.url, location)
                 continue
             if status >= 400:
-                raise WebFetchError(f"{display_url(destination.url)}: HTTP status {status}")
+                raise WebFetchError(f"{self._display(destination.url)}: HTTP status {status}")
             if status < 200 or status >= 300:
-                raise WebFetchError(f"{display_url(destination.url)}: unexpected HTTP status {status}")
+                raise WebFetchError(f"{self._display(destination.url)}: unexpected HTTP status {status}")
             return FetchedResponse(
                 destination.url,
                 body,
                 headers.get("Content-Type", "application/octet-stream"),
                 tuple((name, value) for name, value in headers.items()),
             )
-        raise WebFetchError(f"{display_url(current_url)}: redirect limit exceeded")
+        raise WebFetchError(f"{self._display(current_url)}: redirect limit exceeded")
 
     def _request(self, destination: ValidatedURL) -> tuple[int, http.client.HTTPMessage, bytes]:
         self._throttle()
@@ -201,7 +205,7 @@ class SafeFetcher:
             else "OSError"
         )
         raise WebFetchError(
-            f"{display_url(destination.url)}: network request failed ({reason})"
+            f"{self._display(destination.url)}: network request failed ({reason})"
         ) from last_failure
 
     def _request_address(
@@ -236,6 +240,11 @@ class SafeFetcher:
                     "Accept-Encoding": self.accept_encoding,
                     "Accept-Language": "en-US,en;q=0.9",
                     "Connection": "close",
+                    **(
+                        {"Authorization": destination.authorization}
+                        if destination.authorization
+                        else {}
+                    ),
                 },
             )
             response = connection.getresponse()
@@ -247,7 +256,7 @@ class SafeFetcher:
                 and int(content_length) > self.max_bytes
             ):
                 raise WebFetchError(
-                    f"{display_url(destination.url)}: response exceeds the download size limit"
+                    f"{self._display(destination.url)}: response exceeds the download size limit"
                 )
 
             body = bytearray()
@@ -255,7 +264,7 @@ class SafeFetcher:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise WebFetchError(f"{display_url(destination.url)}: request timed out")
+                    raise WebFetchError(f"{self._display(destination.url)}: request timed out")
                 if connection.sock is not None:
                     connection.sock.settimeout(remaining)
                 chunk = response.read1(min(65536, self.max_bytes + 1 - len(body)))
@@ -264,7 +273,7 @@ class SafeFetcher:
                 body.extend(chunk)
                 if len(body) > self.max_bytes:
                     raise WebFetchError(
-                        f"{display_url(destination.url)}: response exceeds the download size limit"
+                        f"{self._display(destination.url)}: response exceeds the download size limit"
                     )
             decoded = _decode_content(
                 bytes(body),
@@ -277,16 +286,16 @@ class SafeFetcher:
         except ssl.SSLCertVerificationError as exc:
             message = getattr(exc, "verify_message", None) or "the server certificate could not be verified"
             raise WebFetchError(
-                f"{display_url(destination.url)}: TLS certificate verification failed: "
+                f"{self._display(destination.url)}: TLS certificate verification failed: "
                 f"{message}; certificate verification remains enabled"
             ) from exc
         except (socket.timeout, TimeoutError) as exc:
-            raise WebFetchError(f"{display_url(destination.url)}: request timed out") from exc
+            raise WebFetchError(f"{self._display(destination.url)}: request timed out") from exc
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
             if connection.sock is None:
                 raise _ConnectionAttemptError(type(exc).__name__) from exc
             raise WebFetchError(
-                f"{display_url(destination.url)}: network request failed ({type(exc).__name__})"
+                f"{self._display(destination.url)}: network request failed ({type(exc).__name__})"
             ) from exc
         finally:
             connection.close()
