@@ -13,11 +13,12 @@ from .scanner import scan_directory
 from .scope_file import load_scope_file
 from .source_view import render_findings, render_sources, save_public_sources
 from .url_validation import URLScope, URLValidationError, normalize_host
-from .web_fetch import SafeFetcher
+from .web_fetch import SafeFetcher, UA_PRESETS
 from .web_reporting import write_web_report, write_web_report_file
 from .web_scanner import scan_disclosures, scan_observations, scan_resources
 from .web_models import WebScanResult
 from .resource_discovery import retrieve_resources
+from .probe import ProbeResult, probe_wellknown
 
 
 def _add_local_options(parser: argparse.ArgumentParser) -> None:
@@ -68,6 +69,25 @@ def _add_web_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--request-delay", type=float, default=0.2, metavar="SECONDS")
     parser.add_argument("--max-bytes", type=int, default=2 * 1024 * 1024, metavar="BYTES")
     parser.add_argument("--max-resources", type=int, default=50, metavar="COUNT")
+    parser.add_argument(
+        "--ua",
+        choices=tuple(UA_PRESETS),
+        default="silent-night",
+        help="User-Agent preset (default: silent-night)",
+    )
+    parser.add_argument(
+        "--accept-encoding",
+        choices=("identity", "gzip", "deflate"),
+        default="identity",
+        help="HTTP response compression to request (default: identity)",
+    )
+    parser.add_argument("--insecure", action="store_true", help="disable TLS certificate verification")
+    parser.add_argument("--retries", type=int, default=0, metavar="COUNT")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="also request common well-known paths (additional GET requests)",
+    )
     parser.add_argument("--min-confidence", type=float, default=0.0, metavar="0..1")
     parser.add_argument(
         "--scope-file",
@@ -145,6 +165,8 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.error("--request-delay must be at least 0.05 seconds")
     if args.max_bytes < 1 or args.max_resources < 1:
         parser.error("--max-bytes and --max-resources must be positive")
+    if args.retries < 0:
+        parser.error("--retries must not be negative")
     try:
         initial_url, is_bare_target = _normalize_target(args.url)
         patterns = load_custom_patterns(args.config)
@@ -184,13 +206,22 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2 if args.command in {"web", "audit"} else 1
 
-    result, selected_scheme = _retrieve_with_fallback(
+    result, selected_scheme, probe_result = _retrieve_with_fallback(
         initial_url,
         is_bare_target,
         url_scope,
         allowed_hosts,
         args,
     )
+    if probe_result:
+        existing_resources = {
+            resource.fetch_url or resource.url for resource in result.resources
+        }
+        result.resources.extend(
+            resource
+            for resource in probe_result.resources
+            if (resource.fetch_url or resource.url) not in existing_resources
+        )
     result.scan_time = datetime.now(timezone.utc).isoformat()
     result.scope = report_scope
     result.selected_scheme = selected_scheme
@@ -199,7 +230,10 @@ def _scan_web(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         custom_patterns=patterns,
         min_confidence=args.min_confidence,
     )
-    result.observations = scan_observations(result.resources)
+    result.observations = [
+        *(probe_result.observations if probe_result else []),
+        *scan_observations(result.resources),
+    ]
     result.disclosures = scan_disclosures(result.resources, custom_patterns=patterns)
     result.audit = args.command == "audit"
 
@@ -270,12 +304,19 @@ def _retrieve_with_fallback(
     initial_scope: URLScope,
     allowed_hosts: set[str],
     args: argparse.Namespace,
-) -> tuple[WebScanResult, str]:
+) -> tuple[WebScanResult, str, ProbeResult | None]:
+    fetcher_options = {
+        "timeout": args.timeout,
+        "max_bytes": args.max_bytes,
+        "request_delay": args.request_delay,
+        "user_agent": UA_PRESETS[args.ua],
+        "accept_encoding": args.accept_encoding,
+        "insecure": args.insecure,
+        "retries": args.retries,
+    }
     fetcher = SafeFetcher(
         initial_scope,
-        timeout=args.timeout,
-        max_bytes=args.max_bytes,
-        request_delay=args.request_delay,
+        **fetcher_options,
     )
     result = retrieve_resources(initial_url, fetcher, max_resources=args.max_resources)
     selected_scheme = urlsplit(initial_url).scheme.lower()
@@ -284,7 +325,16 @@ def _retrieve_with_fallback(
         for error in result.errors
     )
     if not is_bare_target or result.resources or not result.errors or certificate_error:
-        return result, selected_scheme
+        probe_result = (
+            probe_wellknown(
+                initial_url,
+                fetcher,
+                max_resources=args.max_resources,
+            )
+            if args.probe and result.resources
+            else None
+        )
+        return result, selected_scheme, probe_result
 
     fallback_url = initial_url.replace("https://", "http://", 1)
     fallback_scope = URLScope(
@@ -295,9 +345,7 @@ def _retrieve_with_fallback(
     )
     fallback_fetcher = SafeFetcher(
         fallback_scope,
-        timeout=args.timeout,
-        max_bytes=args.max_bytes,
-        request_delay=args.request_delay,
+        **fetcher_options,
     )
     fallback_result = retrieve_resources(
         fallback_url,
@@ -305,9 +353,18 @@ def _retrieve_with_fallback(
         max_resources=args.max_resources,
     )
     if fallback_result.resources:
-        return fallback_result, "http"
+        probe_result = (
+            probe_wellknown(
+                fallback_url,
+                fallback_fetcher,
+                max_resources=args.max_resources,
+            )
+            if args.probe
+            else None
+        )
+        return fallback_result, "http", probe_result
     fallback_result.errors = [*result.errors, *fallback_result.errors]
-    return fallback_result, "http"
+    return fallback_result, "http", None
 
 
 def _write_report(

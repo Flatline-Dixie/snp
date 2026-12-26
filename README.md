@@ -37,6 +37,7 @@ silent-night web https://example.com
 silent-night web https://example.com --format json
 silent-night web https://example.com --output report.json
 silent-night web https://example.com --allow-host static.example.com --format csv
+silent-night web https://example.com --probe
 silent-night web example.com
 silent-night web 127.0.0.1 --local-lab
 silent-night audit https://example.com
@@ -45,7 +46,7 @@ silent-night audit example.com --scope-file authorized-targets.json
 
 The scanner fetches the HTML, linked JavaScript and stylesheets, CSS imports, externally referenced source maps, and source text embedded in those maps. It inspects inline HTML source without executing it. Cross-origin resources are not fetched unless their host is named with `--allow-host` or in the configuration. Allow-listed hosts are exact host names, not wildcard domains.
 
-A bare domain or IP is tried over HTTPS first, then HTTP if HTTPS cannot be reached. A certificate verification failure is explained and stops the scan rather than downgrading to HTTP; TLS verification is never disabled. The report records the protocol used.
+A bare domain or IP is tried over HTTPS first, then HTTP if HTTPS cannot be reached. A certificate verification failure is explained and stops the scan rather than downgrading to HTTP. TLS verification stays enabled unless `--insecure` is explicitly supplied; that option is intended only for authorized testing and makes HTTPS connections vulnerable to interception. The report records the protocol used.
 
 When supplied, `--scope-file` restricts the initial target and additional linked hosts to an expiring authorization list. Entries are exact host names or IP addresses (or their `http(s)://` origins), not wildcard domains:
 
@@ -60,7 +61,7 @@ The file must have a valid `YYYY-MM-DD` expiry date that has not passed. A suppl
 
 Private, loopback, link-local, multicast, reserved, and unspecified destinations are blocked by default. Use `--local-lab` only for an authorized local test environment; it does not expand the host scope. Redirect destinations receive the same scope and IP-address checks. Validated DNS addresses are pinned for each connection to prevent a second DNS lookup from changing the destination.
 
-Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
+Requests have a 10-second timeout, a 0.2-second minimum interval, a 2 MiB per-response limit, and a 50-resource limit by default. Adjust these with `--timeout`, `--request-delay` (minimum 0.05 seconds), `--max-bytes`, and `--max-resources`. `--ua` selects a built-in User-Agent preset; `--accept-encoding` can request identity, gzip, or deflate responses; and `--retries` controls retries after connection failures (default: none). `--probe` opts into additional GET requests for common well-known paths, capped by `--max-resources`, plus two random-path requests used to recognize soft 404s. It is off by default because it expands the request surface. URLs containing userinfo or credential-like path/query data are rejected by default. `--allow-credential-urls` opts into fetching them; URL userinfo is sent as HTTP Basic authentication. Use this only for authorized credentials. Query values and secret-like path parts are redacted from displayed resource URLs by default.
 
 `web` and `audit` also report passive response observations: missing security headers, weak cookie flags, publicly referenced source maps, server/framework version banners, and forms submitting over HTTP. These are labeled **Observation**, not proof of a vulnerability, and each includes a manual verification suggestion. The scanner inventories API endpoints, internal hostnames, email addresses, and developer comments in retrieved source with resource and line. It never requests discovered endpoints.
 
@@ -84,7 +85,7 @@ silent-night inspect https://example.com --scan --format json --output report.js
 
 ## Website-scanner modules
 
-`url_validation` enforces host scope and public-address rules; `scope_file` validates expiring authorization lists; `web_fetch` performs bounded, pinned HTTP `GET`s and rechecks redirects; `resource_discovery` parses linked assets, CSS imports, and public source maps without executing code. `web_scanner` reuses the local detector and entropy analysis, adding observations and a source-disclosure inventory. `source_view` handles safe source display/search/formatting/saving, and `web_reporting` emits terminal, JSON, and CSV reports without source bodies.
+`url_validation` enforces host scope and public-address rules; `scope_file` validates expiring authorization lists; `web_fetch` performs bounded, pinned HTTP `GET`s and rechecks redirects; `resource_discovery` parses linked assets, CSS imports, and public source maps without executing code; and `probe` optionally checks common exposed paths. `web_scanner` reuses the local detector and entropy analysis, adding observations and a source-disclosure inventory. `source_view` handles safe source display/search/formatting/saving, and `web_reporting` emits terminal, JSON, and CSV reports without source bodies.
 
 ## Detection configuration
 

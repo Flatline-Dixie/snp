@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import secrets
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .web_fetch import SafeFetcher, WebFetchError, decode_response
 from .web_models import SourceResource, WebFinding
@@ -17,10 +17,19 @@ _STATUS_IN_ERROR = re.compile(r"HTTP status (\d{3})$")
 _GIT_HEAD = re.compile(r"^(?:ref: refs/|\[core\]|[0-9a-f]{40}\s*$)", re.MULTILINE)
 _ENV_LINE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=", re.MULTILINE)
 _SQL_DUMP = re.compile(r"(?i)(?:CREATE TABLE|INSERT INTO|-- (?:MySQL|PostgreSQL) dump)")
-_DIRECTORY_LISTING = re.compile(r"(?i)<title>\s*Index of /|<h1>\s*Index of /")
-_JWT_OR_KEY = re.compile(r"(?:eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+_DIRECTORY_LISTING = re.compile(r"(?i)<title>\s*Index of\b|<h1>\s*Index of\b")
 _SQL_ERROR = re.compile(r"(?i)(?:SQL syntax|mysql_fetch|pg_query|ORA-\d{5}|SQLite3::)")
-_BINARY_TYPES = ("application/zip", "application/gzip", "application/x-tar", "application/octet-stream")
+_INFO_PAGE = re.compile(
+    r"(?is)(?:phpinfo\s*\(\)|Apache (?:Server )?Status|Apache Server Information|"
+    r"<title[^>]*>\s*Adminer\b|Adminer \d|sf-toolbar|Symfony Profiler)"
+)
+_BINARY_TYPES = (
+    "application/zip",
+    "application/gzip",
+    "application/x-tar",
+    "application/octet-stream",
+)
+_CONFIDENCE = {"high": 0.9, "medium": 0.7, "low": 0.5}
 
 
 @dataclass(frozen=True)
@@ -146,39 +155,55 @@ def _is_soft_404(body: bytes, content_type: str, digests: set[str], lengths: lis
 
 
 def _looks_real(spec: ProbeSpec, body: bytes, content_type: str, status: int) -> bool:
-    """Confirm a hit by shape rather than by status code alone."""
-    if status in {401, 403}:
-        return True
+    """Accept useful non-HTML responses and recognize known HTML disclosures."""
+    if status != 200 or not body:
+        return False
     media_type = content_type.split(";", 1)[0].strip().lower()
-    if spec.kind == "archive":
-        return media_type in _BINARY_TYPES
+    if spec.kind == "listing" and body.startswith(b"\x00\x00\x00\x01Bud1"):
+        return True
+    if spec.kind == "archive" and media_type in _BINARY_TYPES:
+        return True
     try:
         text = decode_response(body, content_type)
     except ValueError:
+        return media_type not in {"text/html", "application/xhtml+xml"}
+
+    if not text.strip():
         return False
-    if spec.kind == "git":
-        return bool(_GIT_HEAD.search(text[:2048]))
-    if spec.kind == "env":
-        return bool(_ENV_LINE.search(text)) and "<html" not in text[:200].lower()
-    if spec.kind == "sql":
-        return bool(_SQL_DUMP.search(text[:8192]))
-    if spec.kind == "json":
-        try:
-            json.loads(text)
-        except (json.JSONDecodeError, ValueError):
-            return False
+    lowered_prefix = text[:512].lstrip().lower()
+    is_html = (
+        media_type in {"text/html", "application/xhtml+xml"}
+        or lowered_prefix.startswith(("<!doctype html", "<html"))
+    )
+    if not is_html:
+        if spec.kind == "git" and _GIT_HEAD.search(text[:2048]):
+            return True
+        if spec.kind == "env" and _ENV_LINE.search(text):
+            return True
+        if spec.kind == "sql" and _SQL_DUMP.search(text[:8192]):
+            return True
+        if spec.kind == "json":
+            try:
+                json.loads(text)
+            except (json.JSONDecodeError, ValueError):
+                pass
+            else:
+                return True
+        if spec.kind == "listing" and _DIRECTORY_LISTING.search(text[:4096]):
+            return True
+        if spec.kind == "key" and "PRIVATE KEY" in text[:512]:
+            return True
+        if spec.kind == "log" and re.search(r"\d{4}-\d{2}-\d{2}", text[:2048]):
+            return True
         return True
-    if spec.kind == "listing":
-        return bool(_DIRECTORY_LISTING.search(text[:4096])) or text.startswith("\x00\x00\x00\x01Bud1")
-    if spec.kind == "key":
-        return "PRIVATE KEY" in text[:512]
-    if spec.kind == "log":
-        return bool(re.search(r"\d{4}-\d{2}-\d{2}", text[:2048])) and "<html" not in text[:200].lower()
-    if spec.kind == "info":
-        return "<html" not in text[:200].lower() or bool(_DIRECTORY_LISTING.search(text[:4096]))
-    if spec.kind == "config":
-        return "<html" not in text[:200].lower()
-    return bool(text.strip()) and bool(_JWT_OR_KEY.search(text) or len(text) < 20000)
+
+    if _SQL_ERROR.search(text):
+        return True
+    if spec.kind == "info" and (
+        _INFO_PAGE.search(text) or _DIRECTORY_LISTING.search(text[:4096])
+    ):
+        return True
+    return False
 
 
 def _probe_one(
@@ -236,12 +261,16 @@ def probe_wellknown(
     if max_resources < 1 or concurrency < 1:
         raise ValueError("max_resources and concurrency must be positive")
 
+    parts = urlsplit(page_url)
+    base_path = parts.path or "/"
+    if not base_path.endswith("/"):
+        base_path += "/"
+    page_url = urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))
+
     result = ProbeResult()
     specs = wordlist[:max_resources]
     digests, lengths = _baseline(fetcher, page_url)
-    result.soft_404 = bool(digests) and lengths and all(
-        length == lengths[0] for length in lengths
-    )
+    result.soft_404 = bool(digests)
 
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         outcomes = list(
@@ -261,7 +290,7 @@ def probe_wellknown(
                     display_url(urljoin(page_url, spec.path)),
                     1,
                     f"Well-known path present: /{spec.path}",
-                    spec.severity,
+                    _CONFIDENCE[spec.severity],
                     detail,
                     spec.note,
                     spec.severity,

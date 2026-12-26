@@ -14,10 +14,11 @@ import pytest
 
 from silentnight.cli import main
 from silentnight.config import DetectionPattern, load_allowed_hosts
+from silentnight.probe import ProbeSpec, _looks_real, probe_wellknown
 from silentnight.resource_discovery import retrieve_resources
 from silentnight.source_view import render_sources, save_public_sources
 from silentnight.url_validation import URLValidationError, display_url
-from silentnight.web_fetch import SafeFetcher, URLScope, WebFetchError
+from silentnight.web_fetch import SafeFetcher, UA_PRESETS, URLScope, WebFetchError
 from silentnight.web_models import SourceResource, WebScanResult
 from silentnight.web_reporting import write_web_report
 from silentnight.web_scanner import scan_resources
@@ -30,6 +31,8 @@ class MockSite:
     requests: list[str] = field(default_factory=list)
     authorization_headers: list[str | None] = field(default_factory=list)
     request_times: list[float] = field(default_factory=list)
+    user_agents: list[str | None] = field(default_factory=list)
+    accept_encodings: list[str | None] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -41,6 +44,8 @@ def mock_site():
             site.requests.append(self.path)
             site.authorization_headers.append(self.headers.get("Authorization"))
             site.request_times.append(time.monotonic())
+            site.user_agents.append(self.headers.get("User-Agent"))
+            site.accept_encodings.append(self.headers.get("Accept-Encoding"))
             status, headers, body, delay = site.routes.get(
                 self.path,
                 (404, {"Content-Type": "text/plain"}, b"not found", 0),
@@ -465,6 +470,129 @@ def test_resource_limit_and_request_rate_are_enforced(mock_site: MockSite) -> No
     assert mock_site.request_times[1] - mock_site.request_times[0] >= 0.045
 
 
+def test_web_cli_exposes_fetcher_transport_options(
+    mock_site: MockSite,
+    monkeypatch,
+) -> None:
+    from silentnight import cli
+
+    original_fetcher = cli.SafeFetcher
+    fetcher_options: list[dict[str, object]] = []
+
+    def recording_fetcher(scope, **kwargs):
+        fetcher_options.append(kwargs)
+        return original_fetcher(scope, **kwargs)
+
+    monkeypatch.setattr(cli, "SafeFetcher", recording_fetcher)
+    mock_site.routes["/"] = (200, {"Content-Type": "text/plain"}, b"ok", 0)
+
+    status = main(
+        [
+            "web",
+            mock_site.base_url + "/",
+            "--local-lab",
+            "--ua",
+            "chrome",
+            "--accept-encoding",
+            "gzip",
+            "--insecure",
+            "--retries",
+            "2",
+            "--request-delay",
+            "0.05",
+        ]
+    )
+
+    assert status == 0
+    assert fetcher_options == [
+        {
+            "timeout": 10.0,
+            "max_bytes": 2 * 1024 * 1024,
+            "request_delay": 0.05,
+            "user_agent": UA_PRESETS["chrome"],
+            "accept_encoding": "gzip",
+            "insecure": True,
+            "retries": 2,
+        }
+    ]
+    assert mock_site.user_agents == [UA_PRESETS["chrome"]]
+    assert mock_site.accept_encodings == ["gzip"]
+
+
+def test_probe_cli_discovers_paths_relative_to_page_directory_and_keeps_observations(
+    mock_site: MockSite,
+    tmp_path: Path,
+) -> None:
+    mock_site.routes["/panel"] = (200, {"Content-Type": "text/html"}, b"<html/>", 0)
+    mock_site.routes["/panel/.env"] = (
+        200,
+        {"Content-Type": "text/plain"},
+        b"PASSWORD=ProbeSecret-42",
+        0,
+    )
+    output = tmp_path / "probe.json"
+
+    status = main(
+        [
+            "web",
+            mock_site.base_url + "/panel",
+            "--local-lab",
+            "--probe",
+            "--max-resources",
+            "1",
+            "--request-delay",
+            "0.05",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    wellknown = [
+        item for item in report["observations"]
+        if item["finding_type"] == "Well-known path present: /.env"
+    ]
+    assert status == 0
+    assert "/panel/.env" in mock_site.requests
+    assert wellknown and wellknown[0]["confidence"] == 0.9
+    assert wellknown[0]["resource_url"].endswith("/panel/.env")
+
+
+@pytest.mark.parametrize(
+    ("kind", "body", "content_type"),
+    [
+        ("info", b"<html><title>phpinfo()</title></html>", "text/html"),
+        ("info", b"<html><h1>Apache Server Status</h1></html>", "text/html"),
+        ("info", b"<html><title>Adminer</title></html>", "text/html"),
+        ("info", b"<html>Symfony Profiler</html>", "text/html"),
+        ("info", b"<html>SQL syntax error near</html>", "text/html"),
+        ("listing", b"\x00\x00\x00\x01Bud1data", "application/octet-stream"),
+        ("env", b"FROM python:3.11", "text/plain"),
+        ("env", b"export API_KEY=example", "text/plain"),
+        ("vcs", b"12\n", "text/plain"),
+    ],
+)
+def test_probe_kind_signals_and_generic_non_html_responses(
+    kind: str,
+    body: bytes,
+    content_type: str,
+) -> None:
+    assert _looks_real(ProbeSpec("candidate", kind, "low", "test"), body, content_type, 200)
+
+
+def test_probe_soft_404_flag_accepts_varying_baseline_lengths(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "silentnight.probe._baseline",
+        lambda *_args: ({"first", "second"}, [10, 17]),
+    )
+
+    result = probe_wellknown("http://example.test/panel", object(), wordlist=())
+
+    assert result.soft_404 is True
+
+
 def test_custom_configuration_loads_explicit_additional_hosts(tmp_path: Path) -> None:
     config_path = tmp_path / "scanner.json"
     config_path.write_text(
@@ -766,7 +894,13 @@ def test_bare_target_does_not_downgrade_after_certificate_failure(
     requested_schemes: list[str] = []
 
     class FailingHTTPSConnection:
-        def __init__(self, destination, _address: str, _timeout: float) -> None:
+        def __init__(
+            self,
+            destination,
+            _address: str,
+            _timeout: float,
+            _insecure: bool = False,
+        ) -> None:
             requested_schemes.append(destination.scheme)
             self.sock = None
 
